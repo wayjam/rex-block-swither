@@ -1,0 +1,13 @@
+schema = 1
+name = "rex-block-switcher"
+version = "0.1.0"
+rex_api = ">=69"
+
+[lua]
+entry = "src/rex_block_switcher/init.lua"
+paths = ["src"]
+
+[[blocks]]
+name = "com.rex-block-switcher"
+flavor = "com.rex-block-switcher.switcher"
+script = "src/rex_block_switcher/block.lua"

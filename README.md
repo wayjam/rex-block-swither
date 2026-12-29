@@ -2,7 +2,7 @@
 
 Browse and preview the sessions, windows, and blocks on the current Rex Server. Requires Rex 1.1 with API revision 69 or later.
 
-Install with rexipe:
+Install with [rexipe](https://github.com/wayjam/rexipe):
 
 ```sh
 rexipe add git:git@github.com:wayjam/rex-block-swither.git

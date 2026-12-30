@@ -17,21 +17,31 @@ local function label(value, fallback)
 end
 
 local function node(kind, id, name, parent)
-  local result = { kind = kind, id = id, label = name, parent = parent, children = {} }
+  local host = parent and (parent.kind == "Host" and parent or parent.host) or nil
+  local key = host and (host.key .. "/" .. id) or id
+  local result = {
+    kind = kind, id = id, key = key, label = name, parent = parent, host = host, children = {},
+  }
   if parent then parent.children[#parent.children + 1] = result end
   return result
 end
 
 local function search_text(item)
-  if item.kind == "Session" then return item.label end
-  if item.kind == "Window" then return item.parent.label .. " / " .. item.label end
-  return item.parent.parent.label .. " / " .. item.parent.label .. " / " .. item.label
+  local text
+  if item.kind == "Session" then text = item.label
+  elseif item.kind == "Window" then text = item.parent.label .. " / " .. item.label
+  else text = item.parent.parent.label .. " / " .. item.parent.label .. " / " .. item.label end
+  if item.host then return item.host.label .. " / " .. text end
+  return text
 end
 
 local function breadcrumb(item)
-  if item.kind == "Session" then return "Session" end
-  if item.kind == "Window" then return "Window · " .. item.parent.label end
-  return "Block · " .. item.parent.label .. " (" .. item.parent.parent.label .. ")"
+  local text
+  if item.kind == "Session" then text = "Session"
+  elseif item.kind == "Window" then text = "Window · " .. item.parent.label
+  else text = "Block · " .. item.parent.label .. " (" .. item.parent.parent.label .. ")" end
+  if item.host then return text .. " · " .. item.host.label end
+  return text
 end
 
 local function fuzzy_score(query, text)
@@ -79,21 +89,67 @@ local function grid_rect(bounds, index, count)
   return { bx + col * bw / cols, by + row * bh / rows, bw / cols, bh / rows }
 end
 
-local function snapshot(self)
-  local list, err = rex.call("session.list", {})
-  if not list then return nil, err end
-  local roots, by_id, all_items = {}, {}, {}
-  local function remember(item)
-    item.search_text = search_text(item)
-    all_items[#all_items + 1] = item
+local rex_bin
+
+local function resolve_rex_bin()
+  if rex_bin then return rex_bin end
+  rex_bin = "rex"
+  if type(rex.exec.login_path) ~= "function" then return rex_bin end
+  local ok, path = pcall(rex.exec.login_path)
+  if not ok or type(path) ~= "string" then return rex_bin end
+  for dir in (path .. ":"):gmatch("([^:]*):") do
+    if dir ~= "" then
+      local candidate = dir .. "/rex"
+      local probe = rex.exec{ "test", "-x", candidate }
+      if probe and probe.code == 0 then
+        rex_bin = candidate
+        return rex_bin
+      end
+    end
   end
+  return rex_bin
+end
+
+local function remote_call(server, method, args)
+  local ran, result = pcall(rex.exec, {
+    resolve_rex_bin(), "-S", server, "--timeout", "6s", "api", "call", method,
+    rex.json.encode(args or {}),
+  })
+  if not ran then return nil, clean(tostring(result)) end
+  if type(result) ~= "table" then return nil, "Could not run rex" end
+  if result.code ~= 0 then
+    local err = clean(result.stderr)
+    if err == "" then err = "rex exited " .. tostring(result.code) end
+    return nil, err
+  end
+  local decoded, value = pcall(rex.json.decode, result.stdout or "")
+  if not decoded or type(value) ~= "table" then return nil, "Could not read the reply from " .. server end
+  return value
+end
+
+local function call_on(host, method, args)
+  if host and host.server then return remote_call(host.server, method, args) end
+  return rex.call(method, args)
+end
+
+local function window_key(session, window_id)
+  if not window_id then return nil end
+  if session.host then return session.host.key .. "/" .. window_id end
+  return window_id
+end
+
+local function fill_sessions(self, host, roots, by_id, remember)
+  local list, err = call_on(host, "session.list", {})
+  if not list then return nil, err end
+  local parent = host
   for _, info in ipairs(list.sessions or {}) do
     local sid = info.session_id
-    local view, view_error = rex.call("session.view", { session_id = sid })
-    local session = node("Session", sid, label(view and view.label or info.label, "Session " .. (#roots + 1)))
+    local view, view_error = call_on(host, "session.view", { session_id = sid })
+    local session = node("Session", sid, label(view and view.label or info.label, "Session " .. (#(parent and parent.children or roots) + 1)), parent)
     session.active_window_id = view and view.active_window_id
     session.error = view_error
-    roots[#roots + 1], by_id[sid] = session, session
+    if not parent then roots[#roots + 1] = session end
+    by_id[session.key] = session
     remember(session)
     for wi, raw_window in ipairs(view and view.windows or {}) do
       local wid = raw_window.window_id
@@ -101,7 +157,7 @@ local function snapshot(self)
       window.focused_block_id = raw_window.focused_block_id
       window.zoomed_block_id = raw_window.zoomed_block_id or raw_window.tiled_zoomed_block_id
       window.panes = {}
-      by_id[wid] = window
+      by_id[window.key] = window
       remember(window)
       for _, layer in ipairs(raw_window.layers or {}) do
         local rects = {}
@@ -116,7 +172,7 @@ local function snapshot(self)
           local bid = raw_block.block_id
           local block = node("Block", bid, label(raw_block.label, "Block " .. (#window.children + 1)), window)
           block.flavor = raw_block.flavor
-          by_id[bid] = block
+          by_id[block.key] = block
           remember(block)
           if layer.state ~= "minimized" then
             local rect = rects[bid]
@@ -135,13 +191,52 @@ local function snapshot(self)
       end
     end
   end
-  return { roots = roots, by_id = by_id, all_items = all_items }
+  return true
+end
+
+local function snapshot(self)
+  local roots, by_id, all_items = {}, {}, {}
+  local function remember(item)
+    item.search_text = search_text(item)
+    all_items[#all_items + 1] = item
+  end
+  local listed = rex.call("hosts.list", {})
+  local hosts = listed and listed.hosts or {}
+  if #hosts == 0 then
+    local ok, err = fill_sessions(self, nil, roots, by_id, remember)
+    if not ok then return nil, err end
+    return { roots = roots, by_id = by_id, all_items = all_items }
+  end
+
+  local local_host = node("Host", "localhost", "localhost")
+  local_host.key = "host:localhost"
+  roots[1], by_id[local_host.key] = local_host, local_host
+  local ok, err = fill_sessions(self, local_host, roots, by_id, remember)
+  if not ok then return nil, err end
+
+  local status = rex.call("server.status", {})
+  local seen = {}
+  if status and status.host_id then seen[status.host_id] = true end
+  local pending = {}
+  for _, info in ipairs(hosts) do
+    local name = label(info.label, nil)
+    if name and not by_id["host:" .. name] then
+      local host = node("Host", name, name)
+      host.key, host.server, host.error = "host:" .. name, name, "Loading…"
+      roots[#roots + 1], by_id[host.key] = host, host
+      pending[#pending + 1] = host
+    end
+  end
+  return {
+    roots = roots, by_id = by_id, all_items = all_items,
+    pending = pending, remember = remember, seen = seen,
+  }
 end
 
 local function preview_window(model, item)
-  if not item then return nil end
+  if not item or item.kind == "Host" then return nil end
   if item.kind == "Session" then
-    return model.by_id[item.active_window_id] or item.children[1]
+    return model.by_id[window_key(item, item.active_window_id)] or item.children[1]
   end
   if item.kind == "Window" then return item end
   return item.parent
@@ -159,7 +254,7 @@ local function preview_blocks(model, item)
 end
 
 local function capture_lines(block)
-  local result = rex.call("block.method", {
+  local result = call_on(block.host, "block.method", {
     session_id = block.parent.parent.id,
     block_id = block.id,
     method = "format",
@@ -197,14 +292,14 @@ local function preview(self)
     for _, block in ipairs(blocks) do
       local lines, note = capture_lines(block)
       if c.closed or c.preview_request ~= request then return end
-      data[block.id] = { lines = lines, note = note }
+      data[block.key] = { lines = lines, note = note }
     end
     c.preview_panes_data = data
     self:redraw()
   end)
 end
 
-local function rebuild(self, selected_id)
+local function rebuild(self, selected_key)
   local c = self.cache
   local rows, index = {}, nil
   if c.query ~= "" then
@@ -221,13 +316,13 @@ local function rebuild(self, selected_id)
     end)
     rows = matches
     for i, row in ipairs(rows) do
-      if row.item.id == selected_id then index = i end
+      if row.item.key == selected_key then index = i end
     end
   else
     local function walk(item, depth)
       rows[#rows + 1] = { item = item, depth = depth }
-      if item.id == selected_id then index = #rows end
-      if c.expanded[item.id] then
+      if item.key == selected_key then index = #rows end
+      if c.expanded[item.key] then
         for _, child in ipairs(item.children) do walk(child, depth + 1) end
       end
     end
@@ -239,40 +334,100 @@ local function rebuild(self, selected_id)
   preview(self)
 end
 
+local function origin_key(c, id)
+  if not id then return nil end
+  if c.model.by_id["host:localhost"] then return "host:localhost/" .. id end
+  return id
+end
+
+local function drop_host(model, host)
+  model.by_id[host.key] = nil
+  for i, root in ipairs(model.roots) do
+    if root == host then table.remove(model.roots, i); break end
+  end
+end
+
+local function load_remote(self, host, generation)
+  local c = self.cache
+  rex.after(0, function()
+    if c.closed or c.generation ~= generation or c.model.by_id[host.key] ~= host then return end
+    local remote, remote_err = remote_call(host.server, "server.status", {})
+    if c.closed or c.generation ~= generation or c.model.by_id[host.key] ~= host then return end
+    local host_id = remote and remote.host_id
+    if host_id and c.model.seen[host_id] then
+      drop_host(c.model, host)
+    else
+      if host_id then c.model.seen[host_id] = true end
+      if not remote then
+        host.error = remote_err or ("Could not reach " .. host.label)
+      else
+        host.error = nil
+        local ok, err = fill_sessions(self, host, c.model.roots, c.model.by_id, c.model.remember)
+        if c.closed or c.generation ~= generation then return end
+        if not ok then host.error = err or ("Could not list sessions on " .. host.label) end
+      end
+    end
+    local selected = c.rows[c.index]
+    rebuild(self, selected and selected.item.key)
+    self:redraw()
+  end)
+end
+
 local function load(self)
   local c = self.cache
   if c.loading then return end
   c.loading, c.error = true, nil
+  c.generation = (c.generation or 0) + 1
+  local generation = c.generation
   self:redraw()
   rex.after(0, function()
-    if c.closed then return end
+    if c.closed or c.generation ~= generation then return end
     local model, err = snapshot(self)
-    if c.closed then return end
+    if c.closed or c.generation ~= generation then return end
     c.loading = false
     if not model then
       c.error = err or "Could not list sessions"
     else
       local selected = c.rows[c.index]
-      local id = selected and selected.item.id
+      local key = selected and selected.item.key
       c.model = model
       if not selected then
-        local session = model.by_id[c.origin_session]
-        local current = model.by_id[c.origin_block]
+        local session = model.by_id[origin_key(c, c.origin_session)]
+        local current = model.by_id[origin_key(c, c.origin_block)]
+        if model.by_id["host:localhost"] then c.expanded["host:localhost"] = true end
         if current and session then
-          c.expanded[session.id], c.expanded[current.parent.id] = true, true
+          c.expanded[session.key], c.expanded[current.parent.key] = true, true
         elseif session then
-          c.expanded[session.id] = true
+          c.expanded[session.key] = true
         end
-        id = current and current.id or session and session.id
+        key = current and current.key or session and session.key
       end
-      rebuild(self, id)
+      rebuild(self, key)
+      for _, host in ipairs(model.pending or {}) do load_remote(self, host, generation) end
     end
     self:redraw()
   end)
 end
 
+local function expand_host(self, item)
+  local c = self.cache
+  if item.kind ~= "Host" or #item.children == 0 then return end
+  c.expanded[item.key] = true
+  rebuild(self, item.key)
+  self:redraw()
+end
+
+local function remote_client(host, client_label)
+  local listed, err = remote_call(host.server, "client.list", { kinds = { "app" } })
+  if not listed then return nil, err end
+  for _, client in ipairs(listed.clients or {}) do
+    if client.info and client.info.label == client_label then return client.client_id end
+  end
+end
+
 local function jump(self, item)
   local c = self.cache
+  if item.kind == "Host" then expand_host(self, item); return end
   c.jumping, c.error = true, nil
   self:redraw()
   rex.after(0, function()
@@ -281,8 +436,10 @@ local function jump(self, item)
       local block = item.kind == "Block" and item or nil
       local window = block and block.parent or (item.kind == "Window" and item or nil)
       local session = window and window.parent or item
+      local host = item.host
+      local remote = host and host.server
       local sid = session.id
-      local view, err = rex.call("session.view", { session_id = sid })
+      local view, err = call_on(host, "session.view", { session_id = sid })
       if not view then return nil, err end
       local wid = window and window.id or view.active_window_id
       local target_window, target_layer
@@ -300,7 +457,31 @@ local function jump(self, item)
         if not target_layer then return nil, "Block no longer exists. Press r to refresh." end
       end
 
-      if sid ~= c.origin_session then
+      if remote then
+        local opener = c.client_id and rex.call("client.inspect", { client_id = c.client_id })
+        local client_label = opener and opener.client and opener.client.info and opener.client.info.label
+        if type(client_label) ~= "string" or client_label == "" then
+          return nil, "Opening client has no label. Reopen from the Rex app to switch hosts."
+        end
+        local remote_id, list_err = remote_client(host, client_label)
+        if not remote_id then
+          local connected, why = rex.call("client.perform", {
+            client_id = c.client_id, action = "client.host.connect",
+            args = { host = remote }, timeout_ms = 3000,
+          })
+          if not connected then return nil, why or list_err end
+          rex.exec{ "sleep", "1" }
+          remote_id, list_err = remote_client(host, client_label)
+        end
+        if not remote_id then
+          return nil, list_err or ("No Rex app labeled " .. client_label .. " is connected to " .. remote)
+        end
+        local ok, why = remote_call(remote, "client.perform", {
+          client_id = remote_id, action = "session.select",
+          args = { session_id = sid, window_id = wid }, timeout_ms = 3000,
+        })
+        if not ok then return nil, why end
+      elseif sid ~= c.origin_session then
         if not c.client_id or not rex.call("client.inspect", { client_id = c.client_id }) then
           return nil, "Opening client disconnected. Reopen from the Rex app to switch sessions."
         end
@@ -313,18 +494,18 @@ local function jump(self, item)
       if c.closed then return true end
       if block then
         if target_layer.state == "minimized" then
-          local ok, why = rex.call("session.set_layer_state", {
+          local ok, why = call_on(host, "session.set_layer_state", {
             session_id = sid, layer_id = target_layer.layer_id, state = "normal",
           })
           if not ok then return nil, why end
         end
-        return rex.call("session.focus_block", { session_id = sid, block_id = block.id })
+        return call_on(host, "session.focus_block", { session_id = sid, block_id = block.id })
       end
-      if wid and sid == c.origin_session then
-        local ok, why = rex.call("session.focus_window", { session_id = sid, window_id = wid })
+      if wid and (remote or sid == c.origin_session) then
+        local ok, why = call_on(host, "session.focus_window", { session_id = sid, window_id = wid })
         if not ok then return nil, why end
         -- A cancelled or confirmed current-window selection should land on the opener.
-        if c.origin_block and target_window.focused_block_id == self.id then
+        if not remote and c.origin_block and target_window.focused_block_id == self.id then
           return rex.call("session.focus_block", { session_id = sid, block_id = c.origin_block })
         end
       end
@@ -426,7 +607,7 @@ local function draw_preview(self, frame, x, y, w, h)
     return
   end
   if not item or item.kind == "Block" then
-    local data = item and c.preview_panes_data[item.id]
+    local data = item and c.preview_panes_data[item.key]
     local offset, height = draw_single(frame, x, y, w, h, item, data, c.preview_scroll, c.preview_note)
     if offset then c.preview_scroll, c.preview_height = offset, height end
     return
@@ -438,12 +619,12 @@ local function draw_preview(self, frame, x, y, w, h)
   frame:print(x, y, styles.title(rex.text.truncate(title, w)))
   if h < 2 then return end
   if #panes == 0 then
-    frame:print(x, y + 1, styles.dim(rex.text.truncate("No blocks in window", w)))
+    frame:print(x, y + 1, styles.dim(rex.text.truncate(item.kind == "Host" and "No sessions" or "No blocks in window", w)))
     return
   end
   if #panes == 1 then
     local pane = panes[1]
-    local data = c.preview_panes_data[pane.block.id]
+    local data = c.preview_panes_data[pane.block.key]
     local offset, height = draw_single(frame, x, y, w, h, pane.block, data, c.preview_scroll, c.preview_note)
     if offset then c.preview_scroll, c.preview_height = offset, height end
     c.layout.preview_panes[1] = { block = pane.block, x = x, y = y, w = w, h = h }
@@ -453,7 +634,7 @@ local function draw_preview(self, frame, x, y, w, h)
   local px, py, pw, ph = x, y + 1, w, h - 1
   local longest = 0
   for _, pane in ipairs(panes) do
-    local data = c.preview_panes_data[pane.block.id]
+    local data = c.preview_panes_data[pane.block.key]
     if data and data.lines and #data.lines > longest then longest = #data.lines end
   end
   c.preview_scroll = math.min(c.preview_scroll, math.max(0, longest - 1))
@@ -465,7 +646,7 @@ local function draw_preview(self, frame, x, y, w, h)
       if pane.focused then marks = marks .. " *" end
       local style = pane.focused and styles.title or styles.dim
       draw_box(frame, rx, ry, rw, rh, style, marks)
-      local data = c.preview_panes_data[pane.block.id]
+      local data = c.preview_panes_data[pane.block.key]
       local lines = data and data.lines
       if lines and #lines > 0 then
         draw_lines(frame, rx + 1, ry + 1, rw - 2, rh - 2, lines, c.preview_scroll)
@@ -505,45 +686,49 @@ local function draw_tree(self, frame, x, y, w, h)
   end
   c.top = math.min(c.top, c.index)
   c.top = math.max(1, c.top, c.index - h + 1)
-  local origin = c.model.by_id[c.origin_block]
+  local origin_block = origin_key(c, c.origin_block)
+  local origin_session = origin_key(c, c.origin_session)
+  local origin = origin_block and c.model.by_id[origin_block]
   for i = 1, h do
     local row = c.rows[c.top + i - 1]
     if not row then break end
     local item = row.item
-    local is_current = item.id == c.origin_block or item.id == c.origin_session or (origin and origin.parent == item)
+    local is_current = item.key == origin_block or item.key == origin_session or (origin and origin.parent == item)
     local active = c.top + i - 1 == c.index
     local text
+    local name = item.label
+    if item.kind == "Host" and item.error then name = name .. "  " .. clean(item.error) end
     if c.query ~= "" then
-      text = string.format("%s %s%s", active and ">" or " ", item.label, is_current and "  *" or "")
+      text = string.format("%s %s%s", active and ">" or " ", name, is_current and "  *" or "")
       if row.subtitle then text = text .. "  " .. row.subtitle end
     else
-      local glyph = #item.children == 0 and "·" or (c.expanded[item.id] and "▾" or "▸")
+      local glyph = #item.children == 0 and "·" or (c.expanded[item.key] and "▾" or "▸")
       text = string.format("%s %s%s %s%s", active and ">" or " ", string.rep("  ", row.depth), glyph,
-        item.label, is_current and "  *" or "")
+        name, is_current and "  *" or "")
     end
     text = rex.text.truncate(text, w)
     frame:print(x, y + i - 1, active and styles.selected(rex.text.pad(text, w)) or text)
   end
 end
 
-local function select_item(self, id)
+local function select_item(self, key)
   local c = self.cache
-  local item = c.model and c.model.by_id[id]
+  local item = c.model and c.model.by_id[key]
   if not item then return end
   if c.query == "" then
     local parent = item.parent
     while parent do
-      c.expanded[parent.id] = true
+      c.expanded[parent.key] = true
       parent = parent.parent
     end
   end
-  rebuild(self, id)
+  rebuild(self, key)
 end
 
-local function clicked_twice(c, id)
+local function clicked_twice(c, key)
   local now = os.clock()
-  local again = c.last_click and c.last_click.id == id and (now - c.last_click.at) <= 0.4
-  c.last_click = { id = id, at = now }
+  local again = c.last_click and c.last_click.id == key and (now - c.last_click.at) <= 0.4
+  c.last_click = { id = key, at = now }
   return again
 end
 
@@ -614,7 +799,7 @@ rex.block_type{
       if key == "backspace" then
         c.query = drop_last(c.query)
         local selected = c.rows[c.index]
-        rebuild(self, selected and selected.item.id)
+        rebuild(self, selected and selected.item.key)
         self:redraw()
         return
       end
@@ -650,7 +835,7 @@ rex.block_type{
       if c.query ~= "" then
         c.query = ""
         local selected = c.rows[c.index]
-        rebuild(self, selected and selected.item.id)
+        rebuild(self, selected and selected.item.key)
         self:redraw()
       else
         self:close()
@@ -675,13 +860,13 @@ rex.block_type{
     elseif key == "end" or key == "G" or key == "shift+g" then c.index = #c.rows
     elseif key == "right" or key == "l" then
       if c.query == "" and #item.children > 0 then
-        if c.expanded[item.id] then c.index = old + 1
-        else c.expanded[item.id] = true; rebuild(self, item.id) end
+        if c.expanded[item.key] then c.index = old + 1
+        else c.expanded[item.key] = true; rebuild(self, item.key) end
       end
     elseif key == "left" or key == "h" then
       if c.query == "" then
-        if c.expanded[item.id] then c.expanded[item.id] = nil; rebuild(self, item.id)
-        elseif item.parent then rebuild(self, item.parent.id) end
+        if c.expanded[item.key] then c.expanded[item.key] = nil; rebuild(self, item.key)
+        elseif item.parent then rebuild(self, item.parent.key) end
       end
     elseif key == "enter" or key == "return" then jump(self, item); return
     elseif key == "[" or key == "]" or event.text == "[" or event.text == "]" then
@@ -724,13 +909,13 @@ rex.block_type{
         if c.query == "" and #item.children > 0 then
           local glyph_x = c.layout.tree.x + 2 + row.depth * 2
           if x == glyph_x then
-            if c.expanded[item.id] then c.expanded[item.id] = nil else c.expanded[item.id] = true end
-            rebuild(self, item.id)
+            if c.expanded[item.key] then c.expanded[item.key] = nil else c.expanded[item.key] = true end
+            rebuild(self, item.key)
             self:redraw()
             return
           end
         end
-        if clicked_twice(c, item.id) then jump(self, item); return end
+        if clicked_twice(c, item.key) then jump(self, item); return end
         c.index = row_idx
         preview(self)
         self:redraw()
@@ -741,8 +926,8 @@ rex.block_type{
         for i = #panes, 1, -1 do
           local pane = panes[i]
           if inside(pane, x, y) then
-            if clicked_twice(c, pane.block.id) then jump(self, pane.block); return end
-            select_item(self, pane.block.id)
+            if clicked_twice(c, pane.block.key) then jump(self, pane.block); return end
+            select_item(self, pane.block.key)
             self:redraw()
             return
           end

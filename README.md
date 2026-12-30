@@ -1,6 +1,6 @@
 # Rex Block Switcher
 
-Browse and preview the sessions, windows, and blocks on the current Rex Server. Requires Rex 1.1 with API revision 69 or later.
+Browse and preview the sessions, windows, and blocks on this Rex Server and on the other hosts in `rex hosts`. Requires Rex 1.1 with API revision 69 or later.
 
 Install with [rexipe](https://github.com/wayjam/rexipe):
 
@@ -39,3 +39,5 @@ While search is open, typed characters extend the query. `Backspace` deletes one
 | Double-click a pane | Jump to that block |
 
 `*` marks the starting location. `[Z]` marks a zoomed pane. Moving through the tree updates the preview without changing focus. A block row previews that block. A window or session row previews the window, and a window with more than one visible block draws each block in its layout rectangle. Minimized floating layers stay out of that preview. When screen capture is unavailable, the preview shows the block name and flavor. Cross-session jumps use the connected Rex client that opened the switcher.
+
+When `rex hosts` lists other servers, the tree starts with a Host row for localhost and one row for each other host. A host that is the same machine as an earlier row is left out. An unreachable host stays in the tree with its error and no children. Enter or a double-click on a Host row expands it. A jump to another host uses the Rex app whose label matches the app that opened the switcher. If that app is not connected to the host, the switcher asks it to connect, then selects the session on that host.

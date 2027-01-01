@@ -16,7 +16,7 @@ local function invoking_window(view, block_id)
   if not block_id then return active end
 end
 
-local function open(ctx)
+local function open(ctx, opts)
   local view, err = rex.call("session.view", { session_id = ctx.session_id })
   if not view then error(err or "Could not read the Rex session", 0) end
   local window, origin = invoking_window(view, ctx.block_id)
@@ -45,21 +45,25 @@ local function open(ctx)
     focus = true,
     layout = rex.layout.block{
       flavor = FLAVOR,
-      options = { session_id = ctx.session_id, block_id = origin_id, client_id = ctx.client_id },
+      options = {
+        session_id = ctx.session_id, block_id = origin_id, client_id = ctx.client_id,
+        view = opts.view, grid = opts.grid,
+      },
     },
   }
   if not result then error(open_err or "Could not open Rex Block Switcher", 0) end
   return result
 end
 
-function M.setup()
+function M.setup(opts)
+  opts = opts or {}
   rex.action{
     name = "rex_block_switcher_open",
     title = "Switch Session / Window / Block…",
     category = "Rex",
     description = "Preview and switch between Rex sessions, windows, and blocks",
     keywords = "session window block preview switch",
-    run = open,
+    run = function(ctx) return open(ctx, opts) end,
   }
 end
 

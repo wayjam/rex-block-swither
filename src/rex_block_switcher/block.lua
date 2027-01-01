@@ -110,12 +110,12 @@ local function resolve_rex_bin()
   return rex_bin
 end
 
-local function remote_call(server, method, args)
-  local ran, result = pcall(rex.exec, {
-    resolve_rex_bin(), "-S", server, "--timeout", "6s", "api", "call", method,
-    rex.json.encode(args or {}),
-  })
-  if not ran then return nil, clean(tostring(result)) end
+local function remote_command(server, method, args)
+  return { resolve_rex_bin(), "-S", server, "--timeout", "6s", "api", "call", method,
+    rex.json.encode(args or {}) }
+end
+
+local function remote_result(server, result)
   if type(result) ~= "table" then return nil, "Could not run rex" end
   if result.code ~= 0 then
     local err = clean(result.stderr)
@@ -125,6 +125,12 @@ local function remote_call(server, method, args)
   local decoded, value = pcall(rex.json.decode, result.stdout or "")
   if not decoded or type(value) ~= "table" then return nil, "Could not read the reply from " .. server end
   return value
+end
+
+local function remote_call(server, method, args)
+  local ran, result = pcall(rex.exec, remote_command(server, method, args))
+  if not ran then return nil, clean(tostring(result)) end
+  return remote_result(server, result)
 end
 
 local function call_on(host, method, args)
@@ -253,8 +259,8 @@ local function preview_blocks(model, item)
   return blocks
 end
 
-local function capture_lines(block)
-  local result = call_on(block.host, "block.method", {
+local function capture_args(block)
+  return {
     session_id = block.parent.parent.id,
     block_id = block.id,
     method = "format",
@@ -262,7 +268,10 @@ local function capture_lines(block)
       format = "text", trim = true, max_bytes = 16384,
       area = { from = { tag = "active", x = 0, y = 0 } },
     },
-  })
+  }
+end
+
+local function screen_data(result)
   local content = result and result.content
   local note = result and "Screen is empty" or "Screen preview unavailable"
   local lines = {}
@@ -271,7 +280,7 @@ local function capture_lines(block)
       lines[#lines + 1] = clean(line)
     end
   end
-  return lines, note
+  return { lines = lines, note = note }
 end
 
 local function preview(self)
@@ -280,6 +289,10 @@ local function preview(self)
   local request = c.preview_request
   local selected = c.rows[c.index]
   local item = selected and selected.item
+  if c.grid then
+    c.preview_scroll = 0
+    return
+  end
   local blocks = preview_blocks(c.model, item)
   c.preview_item, c.preview_scroll = item, 0
   c.preview_panes_data = {}
@@ -290,19 +303,67 @@ local function preview(self)
     if c.closed or c.preview_request ~= request then return end
     local data = {}
     for _, block in ipairs(blocks) do
-      local lines, note = capture_lines(block)
+      local result = call_on(block.host, "block.method", capture_args(block))
       if c.closed or c.preview_request ~= request then return end
-      data[block.key] = { lines = lines, note = note }
+      data[block.key] = screen_data(result)
     end
     c.preview_panes_data = data
     self:redraw()
   end)
 end
 
+local function grid_rows(c, selected_key)
+  local selected = c.model.by_id[selected_key]
+  local window = preview_window(c.model, selected)
+  local rows, index = {}, nil
+  for _, item in ipairs(c.model.all_items) do
+    if item.kind == "Window" and #item.children > 0 then
+      local score = fuzzy_score(c.query, item.search_text)
+      local target = item
+      if not score then
+        for _, block in ipairs(item.children) do
+          local match = fuzzy_score(c.query, block.search_text)
+          if match and (not score or match > score) then score, target = match, block end
+        end
+      end
+      if score then
+        if window == item and selected.kind == "Block" then target = selected end
+        rows[#rows + 1] = { item = item, target = target, score = score }
+      end
+    end
+  end
+  if c.query ~= "" then
+    table.sort(rows, function(a, b)
+      if a.score ~= b.score then return a.score > b.score end
+      return a.item.search_text < b.item.search_text
+    end)
+  end
+  for i, row in ipairs(rows) do
+    if row.item == window then index = i end
+  end
+  if #rows == 0 then c.zoom = false end
+  if not index then
+    local current = c.rows[c.index]
+    if current and current.item then
+      for i, row in ipairs(rows) do
+        if row.item.key == current.item.key then index = i; break end
+      end
+    end
+  end
+  return rows, index
+end
+
+local function selection(c)
+  local row = c.rows[c.index]
+  return row and (row.target or row.item)
+end
+
 local function rebuild(self, selected_key)
   local c = self.cache
   local rows, index = {}, nil
-  if c.query ~= "" then
+  if c.grid then
+    rows, index = grid_rows(c, selected_key)
+  elseif c.query ~= "" then
     local matches = {}
     for _, item in ipairs(c.model.all_items) do
       local score = fuzzy_score(c.query, item.search_text)
@@ -367,8 +428,8 @@ local function load_remote(self, host, generation)
         if not ok then host.error = err or ("Could not list sessions on " .. host.label) end
       end
     end
-    local selected = c.rows[c.index]
-    rebuild(self, selected and selected.item.key)
+    local selected = selection(c)
+    rebuild(self, selected and selected.key)
     self:redraw()
   end)
 end
@@ -388,9 +449,9 @@ local function load(self)
     if not model then
       c.error = err or "Could not list sessions"
     else
-      local selected = c.rows[c.index]
-      local key = selected and selected.item.key
-      c.model = model
+      local selected = selection(c)
+      local key = selected and selected.key
+      c.model, c.screens = model, {}
       if not selected then
         local session = model.by_id[origin_key(c, c.origin_session)]
         local current = model.by_id[origin_key(c, c.origin_block)]
@@ -594,6 +655,27 @@ local function draw_single(frame, x, y, w, h, block, data, scroll, note)
   return offset, height
 end
 
+local function draw_panes(frame, panes, hits, screens, x, y, w, h, scroll, note, target)
+  for _, pane in ipairs(panes) do
+    local rx, ry, rw, rh = pane_cells(x, y, w, h, pane.rect)
+    if rw >= 2 and rh >= 2 then
+      local marks = pane.block.label
+      if pane.zoomed then marks = marks .. " [Z]" end
+      if pane.focused then marks = marks .. " *" end
+      local style = pane.block == target and styles.selected or pane.focused and styles.title or styles.dim
+      draw_box(frame, rx, ry, rw, rh, style, marks)
+      local data = screens[pane.block.key]
+      local lines = data and data.lines
+      if lines and #lines > 0 then
+        draw_lines(frame, rx + 1, ry + 1, rw - 2, rh - 2, lines, scroll)
+      elseif rw > 2 and rh > 2 then
+        frame:print(rx + 1, ry + 1, styles.dim(rex.text.truncate((data and data.note) or note or "", rw - 2)))
+      end
+      hits[#hits + 1] = { block = pane.block, x = rx, y = ry, w = rw, h = rh }
+    end
+  end
+end
+
 local function draw_preview(self, frame, x, y, w, h)
   local c = self.cache
   c.layout.preview = { x = x, y = y, w = w, h = h }
@@ -638,26 +720,96 @@ local function draw_preview(self, frame, x, y, w, h)
     if data and data.lines and #data.lines > longest then longest = #data.lines end
   end
   c.preview_scroll = math.min(c.preview_scroll, math.max(0, longest - 1))
-  for _, pane in ipairs(panes) do
-    local rx, ry, rw, rh = pane_cells(px, py, pw, ph, pane.rect)
-    if rw >= 2 and rh >= 2 then
-      local marks = pane.block.label
-      if pane.zoomed then marks = marks .. " [Z]" end
-      if pane.focused then marks = marks .. " *" end
-      local style = pane.focused and styles.title or styles.dim
-      draw_box(frame, rx, ry, rw, rh, style, marks)
-      local data = c.preview_panes_data[pane.block.key]
-      local lines = data and data.lines
-      if lines and #lines > 0 then
-        draw_lines(frame, rx + 1, ry + 1, rw - 2, rh - 2, lines, c.preview_scroll)
-      elseif rw > 2 and rh > 2 then
-        frame:print(rx + 1, ry + 1, styles.dim(rex.text.truncate((data and data.note) or c.preview_note or "", rw - 2)))
-      end
-      c.layout.preview_panes[#c.layout.preview_panes + 1] = {
-        block = pane.block, x = rx, y = ry, w = rw, h = rh,
-      }
+  draw_panes(frame, panes, c.layout.preview_panes, c.preview_panes_data, px, py, pw, ph, c.preview_scroll, c.preview_note)
+end
+
+local function next_capture(c)
+  if not c.grid or c.small or c.loading or c.closed then return end
+  local function missing(index)
+    for _, pane in ipairs(c.rows[index].item.panes) do
+      if not c.screens[pane.block.key] then return pane.block end
     end
   end
+  if not c.rows[c.index] then return end
+  local block = missing(c.index)
+  if block then return block end
+  for _, card in ipairs(c.layout.cards or {}) do
+    if c.rows[card.index] then
+      block = missing(card.index)
+      if block then return block end
+    end
+  end
+end
+
+local function schedule_capture(self)
+  local c = self.cache
+  if c.capturing or not next_capture(c) then return end
+  c.capturing = true
+  rex.after(0.02, function()
+    local block = next_capture(c)
+    if not block then c.capturing = false; return end
+    local cache = c.screens
+    local function finish(result)
+      c.capturing = false
+      if c.closed then return end
+      cache[block.key] = screen_data(result)
+      self:redraw()
+    end
+    finish(call_on(block.host, "block.method", capture_args(block)))
+  end)
+end
+
+local function draw_grid(self, frame, w, h)
+  local c = self.cache
+  local cards, bands = {}, {}
+  c.layout.cards, c.layout.bands = cards, bands
+  if #c.rows == 0 then
+    local empty = c.loading and "Loading…" or c.query ~= "" and "No matches" or "No windows"
+    frame:print(2, 3, styles.dim(empty))
+    return
+  end
+  local cols = math.max(1, math.min(4, math.floor(w / (c.min_width + 2))))
+  for index, row in ipairs(c.rows) do
+    local band = bands[#bands]
+    local session = row.item.parent
+    if not band or band.count == cols or band.session ~= session then
+      band = { first = index, count = 0, session = session }
+      bands[#bands + 1] = band
+    end
+    row.band, row.col = #bands, band.count
+    band.count = band.count + 1
+  end
+  local active = c.rows[c.index].band
+  local height = math.min(h, c.card_height + 1)
+  local visible = math.floor(h / height)
+  c.first_band = math.max(1, active - visible + 1, math.min(c.first_band, active, #bands - visible + 1))
+  local first = c.zoom and active or c.first_band
+  local last = c.zoom and active or math.min(#bands, first + visible - 1)
+  if c.zoom or #bands == 1 then height = h end
+  for b = first, last do
+    local band = bands[b]
+    local y = 3 + (b - first) * height
+    local heading = band.session.search_text
+    frame:print(2, y, styles.title(rex.text.truncate(heading, w - 2)))
+    local count = c.zoom and 1 or band.count
+    local columns = c.zoom and 1 or math.min(cols, #band.session.children)
+    for col = 0, count - 1 do
+      local index = c.zoom and c.index or band.first + col
+      local row = c.rows[index]
+      local x = 2 + math.floor(col * w / columns)
+      local width = math.floor((col + 1) * w / columns) - x
+      local card = { index = index, x = x, y = y + 1, w = width, h = height - 1, panes = {} }
+      cards[#cards + 1] = card
+      local selected = index == c.index
+      local caption = (selected and "> " or "  ") .. row.item.label
+      local style = selected and styles.selected or styles.dim
+      frame:print(x, y + 1, style(rex.text.pad(rex.text.truncate(caption, width), width)))
+      draw_panes(frame, row.item.panes, card.panes, c.screens, x, y + 2, width, height - 2,
+        selected and c.preview_scroll or 0, "Loading…", selected and row.target)
+      if #row.item.panes == 0 then frame:print(x, y + 2, styles.dim("No visible blocks")) end
+    end
+  end
+  schedule_capture(self)
 end
 
 local function draw_search(self, frame, x, y, w)
@@ -711,6 +863,24 @@ local function draw_tree(self, frame, x, y, w, h)
   end
 end
 
+local function move_grid(c, key)
+  local row = c.rows[c.index]
+  if not row or #c.rows == 0 then return end
+  local bands = c.layout and c.layout.bands or {}
+  local band = bands[row.band]
+  if key == "left" or key == "h" then
+    if row.col > 0 then c.index = c.index - 1 end
+  elseif key == "right" or key == "l" then
+    if band and row.col + 1 < band.count then c.index = c.index + 1 end
+  elseif key == "up" or key == "k" then
+    local above = bands[row.band - 1]
+    if above then c.index = above.first + math.min(row.col, above.count - 1) end
+  elseif key == "down" or key == "j" then
+    local below = bands[row.band + 1]
+    if below then c.index = below.first + math.min(row.col, below.count - 1) end
+  end
+end
+
 local function select_item(self, key)
   local c = self.cache
   local item = c.model and c.model.by_id[key]
@@ -743,6 +913,11 @@ rex.block_type{
     c.mode, c.query, c.preview_scroll = "tree", "", 0
     c.preview_panes_data, c.layout = {}, {}
     c.model = { roots = {}, by_id = {}, all_items = {} }
+    c.screens, c.first_band = {}, 1
+    local grid = type(opts.grid) == "table" and opts.grid or {}
+    c.grid = opts.view == "grid"
+    c.min_width = math.max(16, tonumber(grid.min_width) or 38)
+    c.card_height = math.max(4, tonumber(grid.height) or 12)
     load(self)
   end,
   close = function(self)
@@ -752,20 +927,24 @@ rex.block_type{
     local c, w, h = self.cache, frame.width, frame.height
     c.layout = { preview_panes = {} }
     if w < 2 or h < 1 then return end
-    frame:print(2, 1, styles.title(rex.text.truncate("Session / Window / Block", w - 1)))
+    frame:print(2, 1, styles.title(rex.text.truncate(c.grid and "Grid" or "Session / Window / Block", w - 1)))
     c.small = h < 8 or w < 26
     if c.small then
       if h > 1 then frame:print(2, h, styles.dim(rex.text.truncate("Esc Close · Resize", w - 1))) end
       return
     end
-    local body = h - 5
-    if w >= 76 then
+    if c.grid then
+      draw_search(self, frame, 2, 2, w - 2)
+      draw_grid(self, frame, w - 2, h - 5)
+    elseif w >= 76 then
+      local body = h - 5
       local split = math.min(46, math.floor(w * 0.38))
       draw_search(self, frame, 2, 2, split - 2)
       draw_tree(self, frame, 2, 3, split - 2, body)
       for y = 2, h - 2 do frame:print(split, y, styles.dim("│")) end
       draw_preview(self, frame, split + 2, 2, w - split - 2, body + 2)
     else
+      local body = h - 5
       draw_search(self, frame, 2, 2, w - 2)
       local tree_height = math.max(1, math.floor(body / 2))
       draw_tree(self, frame, 2, 3, w - 2, tree_height)
@@ -773,12 +952,18 @@ rex.block_type{
     end
     if c.jumping or c.error then
       frame:print(2, h - 1, styles.warning(rex.text.truncate(clean(c.error or "Switching…"), w - 2)))
-    elseif c.rows[c.index] then
-      local item = c.rows[c.index].item
+    elseif selection(c) then
+      local item = selection(c)
       frame:print(2, h - 1, styles.dim(rex.text.truncate(item.kind .. " · " .. item.label, w - 2)))
     end
-    local hint = w >= 76 and "↑↓ Move   ←→ Fold   / Search   Enter Switch   [ ] Preview   r Refresh   Esc Close"
-      or "↑↓ Move  / Search  Enter Go  Esc Close"
+    local hint
+    if c.grid then
+      hint = w >= 76 and "hjkl Move   / Search   Space Zoom   Tab Tree   Enter Switch   [ ] Preview   r Refresh   Esc Close"
+        or "hjkl Move  / Search  Tab Tree  Enter Go  Esc Close"
+    else
+      hint = w >= 76 and "↑↓ Move   ←→ Fold   / Search   Tab Grid   Enter Switch   [ ] Preview   r Refresh   Esc Close"
+        or "↑↓ Move  / Search  Tab Grid  Enter Go  Esc Close"
+    end
     frame:print(2, h, styles.title(rex.text.truncate(hint, w - 2)))
   end,
   key = function(self, event)
@@ -792,25 +977,21 @@ rex.block_type{
       end
       if c.loading or c.small then return end
       if key == "enter" or key == "return" then
-        local row = c.rows[c.index]
-        if row then jump(self, row.item) end
+        local item = selection(c)
+        if item then jump(self, item) end
         return
       end
       if key == "backspace" then
         c.query = drop_last(c.query)
-        local selected = c.rows[c.index]
-        rebuild(self, selected and selected.item.key)
+        local selected = selection(c)
+        rebuild(self, selected and selected.key)
         self:redraw()
         return
       end
-      if key == "up" then
-        c.index = math.max(1, c.index - 1)
-        preview(self)
-        self:redraw()
-        return
-      end
-      if key == "down" then
-        c.index = math.min(math.max(#c.rows, 1), c.index + 1)
+      if key == "up" or key == "down" or (c.grid and (key == "left" or key == "right")) then
+        if c.grid then move_grid(c, key)
+        elseif key == "up" then c.index = math.max(1, c.index - 1)
+        else c.index = math.min(math.max(#c.rows, 1), c.index + 1) end
         preview(self)
         self:redraw()
         return
@@ -832,10 +1013,13 @@ rex.block_type{
     end
 
     if key == "escape" or key == "esc" then
-      if c.query ~= "" then
+      if c.zoom then
+        c.zoom = false
+        self:redraw()
+      elseif c.query ~= "" then
         c.query = ""
-        local selected = c.rows[c.index]
-        rebuild(self, selected and selected.item.key)
+        local selected = selection(c)
+        rebuild(self, selected and selected.key)
         self:redraw()
       else
         self:close()
@@ -850,11 +1034,24 @@ rex.block_type{
       return
     end
     if key == "r" then load(self); return end
+    if key == "tab" then
+      local selected = selection(c)
+      c.grid = not c.grid
+      c.zoom = false
+      c.mode = "tree"
+      rebuild(self, selected and selected.key)
+      self:redraw()
+      return
+    end
     local row = c.rows[c.index]
     if not row then return end
-    local item = row.item
+    local item = selection(c)
     local old, previous_rows = c.index, c.rows
-    if key == "up" or key == "k" then c.index = math.max(1, old - 1)
+    if c.grid and (key == "space" or event.text == " ") then
+      c.zoom = not c.zoom
+    elseif c.grid and (key == "left" or key == "h" or key == "right" or key == "l" or key == "up" or key == "k" or key == "down" or key == "j") then
+      move_grid(c, key)
+    elseif key == "up" or key == "k" then c.index = math.max(1, old - 1)
     elseif key == "down" or key == "j" then c.index = math.min(#c.rows, old + 1)
     elseif key == "home" or key == "g" then c.index = 1
     elseif key == "end" or key == "G" or key == "shift+g" then c.index = #c.rows
@@ -884,12 +1081,17 @@ rex.block_type{
       if ev.kind == "wheel" then
         local dy = ev.dy or 0
         if dy == 0 then return end
-        if inside(c.layout.tree, x, y) and #c.rows > 0 then
+        if c.grid then
+          local old = c.index
+          move_grid(c, dy > 0 and "down" or "up")
+          if c.index ~= old then preview(self) end
+          self:redraw()
+        elseif inside(c.layout.tree, x, y) and #c.rows > 0 then
           local old = c.index
           c.index = math.max(1, math.min(#c.rows, c.index + (dy > 0 and 1 or -1)))
           if c.index ~= old then preview(self) end
           self:redraw()
-        elseif inside(c.layout.preview, x, y) then
+        elseif inside(c.layout.preview, x, y) or c.grid then
           c.preview_scroll = math.max(0, c.preview_scroll + (dy > 0 and 3 or -3))
           self:redraw()
         end
@@ -899,6 +1101,24 @@ rex.block_type{
       if inside(c.layout.search, x, y) then
         c.mode = "search"
         self:redraw()
+        return
+      end
+      if c.grid then
+        for _, card in ipairs(c.layout.cards or {}) do
+          if inside(card, x, y) then
+            local target = c.rows[card.index].target
+            for i = #card.panes, 1, -1 do
+              local pane = card.panes[i]
+              if inside(pane, x, y) then target = pane.block; break end
+            end
+            if clicked_twice(c, target.key) then jump(self, target); return end
+            c.index = card.index
+            c.rows[card.index].target = target
+            preview(self)
+            self:redraw()
+            return
+          end
+        end
         return
       end
       if inside(c.layout.tree, x, y) then

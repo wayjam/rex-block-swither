@@ -1,6 +1,9 @@
 local namespace = debug.getinfo(1, "S").source:match("^(.*/)") or ""
 local chrome = require(namespace .. "chrome")
 local navigation = require(namespace .. "navigation")
+local jobs = require(namespace .. "jobs")
+local matches = require(namespace .. "matches")
+local palette = require(namespace .. "palette")
 
 local FLAVOR = "com.rex-block-switcher.switcher"
 local styles = chrome.styles
@@ -32,42 +35,6 @@ local function search_text(item)
   else text = item.parent.parent.label .. " / " .. item.parent.label .. " / " .. item.label end
   if item.host then return item.host.label .. " / " .. text end
   return text
-end
-
-local function breadcrumb(item)
-  local text
-  if item.kind == "Session" then text = "Session"
-  elseif item.kind == "Window" then text = "Window · " .. item.parent.label
-  else text = "Block · " .. item.parent.label .. " (" .. item.parent.parent.label .. ")" end
-  if item.host then return text .. " · " .. item.host.label end
-  return text
-end
-
-local function fuzzy_score(query, text)
-  if query == "" then return 0 end
-  local q, t = query:lower(), text:lower()
-  local qi, score, prev, first = 1, 0, 0, nil
-  for i, ch in t:gmatch("()(" .. utf8.charpattern .. ")") do
-    if ch == q:sub(qi, qi + #ch - 1) then
-      local bonus = 1
-      if i == 1 then
-        bonus = bonus + 8
-      else
-        local before = t:sub(i - 1, i - 1)
-        if before == " " or before == "/" or before == "-" or before == "_" or before == "." then
-          bonus = bonus + 6
-        end
-      end
-      if prev == i - 1 then bonus = bonus + 4 end
-      score = score + bonus
-      if not first then first = i end
-      prev = i + #ch - 1
-      qi = qi + #ch
-      if qi > #q then break end
-    end
-  end
-  if qi <= #q then return nil end
-  return score + (first == 1 and 4 or 0) - #t * 0.01
 end
 
 local function layout_rects(layout, rects)
@@ -128,14 +95,14 @@ local function remote_result(server, result)
 end
 
 local function remote_call(server, method, args)
-  local ran, result = pcall(rex.exec, remote_command(server, method, args))
-  if not ran then return nil, clean(tostring(result)) end
+  local result, err = jobs.run(remote_command(server, method, args))
+  if not result then return nil, err end
   return remote_result(server, result)
 end
 
 local function call_on(host, method, args)
   if host and host.server then return remote_call(host.server, method, args) end
-  return rex.call(method, args)
+  return jobs.call(method, args)
 end
 
 local function window_key(session, window_id)
@@ -206,7 +173,7 @@ local function snapshot(self)
     item.search_text = search_text(item)
     all_items[#all_items + 1] = item
   end
-  local listed = rex.call("hosts.list", {})
+  local listed = jobs.call("hosts.list", {})
   local hosts = listed and listed.hosts or {}
   if #hosts == 0 then
     local ok, err = fill_sessions(self, nil, roots, by_id, remember)
@@ -220,7 +187,7 @@ local function snapshot(self)
   local ok, err = fill_sessions(self, local_host, roots, by_id, remember)
   if not ok then return nil, err end
 
-  local status = rex.call("server.status", {})
+  local status = jobs.call("server.status", {})
   local seen = {}
   if status and status.host_id then seen[status.host_id] = true end
   local pending = {}
@@ -299,16 +266,16 @@ local function preview(self)
   c.preview_note = #blocks > 0 and "Loading preview…" or (item and item.kind ~= "Block" and "No blocks in window" or "No block to preview")
   if #blocks == 0 then return end
 
-  rex.after(0.035, function()
+  jobs.after(self, 0.035, function()
     if c.closed or c.preview_request ~= request then return end
     local data = {}
     for _, block in ipairs(blocks) do
       local result = call_on(block.host, "block.method", capture_args(block))
       if c.closed or c.preview_request ~= request then return end
       data[block.key] = screen_data(result)
+      c.preview_panes_data = data
+      self:redraw()
     end
-    c.preview_panes_data = data
-    self:redraw()
   end)
 end
 
@@ -318,17 +285,17 @@ local function grid_rows(c, selected_key)
   local rows, index = {}, nil
   for _, item in ipairs(c.model.all_items) do
     if item.kind == "Window" and #item.children > 0 then
-      local score = fuzzy_score(c.query, item.search_text)
+      local score, hits = matches.score(c.query, item.search_text)
       local target = item
       if not score then
         for _, block in ipairs(item.children) do
-          local match = fuzzy_score(c.query, block.search_text)
-          if match and (not score or match > score) then score, target = match, block end
+          local match, positions = matches.score(c.query, block.search_text)
+          if match and (not score or match > score) then score, target, hits = match, block, positions end
         end
       end
       if score then
         if window == item and selected.kind == "Block" then target = selected end
-        rows[#rows + 1] = { item = item, target = target, score = score }
+        rows[#rows + 1] = { item = item, target = target, score = score, hits = hits, path = target.search_text }
       end
     end
   end
@@ -356,18 +323,16 @@ local function rebuild(self, selected_key)
   if c.grid then
     rows, index = grid_rows(c, selected_key)
   elseif c.query ~= "" then
-    local matches = {}
     for _, item in ipairs(c.model.all_items) do
-      local score = fuzzy_score(c.query, item.search_text)
+      local score, hits = matches.score(c.query, item.search_text)
       if score then
-        matches[#matches + 1] = { item = item, depth = 0, score = score, subtitle = breadcrumb(item) }
+        rows[#rows + 1] = { item = item, depth = 0, score = score, hits = hits }
       end
     end
-    table.sort(matches, function(a, b)
+    table.sort(rows, function(a, b)
       if a.score ~= b.score then return a.score > b.score end
       return a.item.search_text < b.item.search_text
     end)
-    rows = matches
     for i, row in ipairs(rows) do
       if row.item.key == selected_key then index = i end
     end
@@ -402,23 +367,33 @@ end
 
 local function discover_hosts(self, model, generation)
   local c = self.cache
-  local function stale()
-    return c.closed or c.generation ~= generation
-  end
-  local function publish(host, remote, err)
+  local next_host = 1
+  local function fetch(host)
+    local remote, err = remote_call(host.server, "server.status", {})
+    if c.closed or c.generation ~= generation then return end
     local id = remote and remote.host_id
     if id and model.seen[id] then
       drop_host(model, host)
-    else
+    elseif remote then
       if id then model.seen[id] = true end
-      if remote then
-        local ok
-        ok, err = fill_sessions(self, host, model.roots, model.by_id, model.remember)
-        if stale() then return end
-        if not ok and not err then err = "Could not list sessions" end
+      local staged, items, ids = node("Host", host.id, host.label), {}, {}
+      staged.key, staged.server = host.key, host.server
+      local ok, why = fill_sessions(self, staged, {}, ids, function(item) items[#items + 1] = item end)
+      if c.closed or c.generation ~= generation then return end
+      if ok then
+        host.children = staged.children
+        for _, session in ipairs(host.children) do session.parent = host end
+        for _, item in ipairs(items) do
+          item.host = host
+          model.by_id[item.key] = item
+          model.remember(item)
+        end
       end
-      host.error = err
+      host.error = why
+    else
+      host.error = err or "Offline"
     end
+    if host.error and model.by_id[host.key] then c.offline = c.offline + 1 end
     c.pending_hosts = c.pending_hosts - 1
     local selected = selection(c)
     local key = selected and selected.key
@@ -428,36 +403,24 @@ local function discover_hosts(self, model, generation)
     rebuild(self, key)
     self:redraw()
   end
-  local function batch(first)
-    if stale() then return end
-    local last = math.min(first + 3, #model.pending)
-    local jobs = {}
-    for i = first, last do
-      local host = model.pending[i]
-      local process, err = rex.exec.start(remote_command(host.server, "server.status", {}))
-      jobs[i] = { process = process, error = err }
+  local function worker()
+    while not c.closed and c.generation == generation and next_host <= #model.pending do
+      local host = model.pending[next_host]
+      next_host = next_host + 1
+      fetch(host)
     end
-    for i = first, last do
-      if stale() then return end
-      local host, job = model.pending[i], jobs[i]
-      local remote, err
-      if job.process then remote, err = remote_result(host.server, job.process:wait()) end
-      if stale() then return end
-      publish(host, remote, err or job.error)
-    end
-    if last < #model.pending then rex.after(0, function() batch(last + 1) end) end
   end
-  rex.after(0.18, function() batch(1) end)
+  for _ = 1, math.min(#model.pending, 4) do jobs.after(self, 0, worker) end
 end
 
-local function load(self)
+local function load(self, preferred)
   local c = self.cache
   if c.loading then return end
   c.loading, c.error = true, nil
   c.generation = (c.generation or 0) + 1
   local generation = c.generation
   self:redraw()
-  rex.after(0, function()
+  jobs.after(self, 0, function()
     if c.closed or c.generation ~= generation then return end
     local model, err = snapshot(self)
     if c.closed or c.generation ~= generation then return end
@@ -465,10 +428,10 @@ local function load(self)
     if not model then
       c.error = err or "Could not list sessions"
     else
-      local selected = selection(c)
+      local selected = preferred or selection(c)
       local key = selected and selected.key
       c.model, c.screens = model, {}
-      c.pending_hosts = #(model.pending or {})
+      c.pending_hosts, c.offline = #(model.pending or {}), 0
       c.restore_key = selected and selected.host and selected.host.server and key
       if not selected then
         local session = model.by_id[origin_key(c, c.origin_session)]
@@ -509,7 +472,7 @@ local function jump(self, item)
   if item.kind == "Host" then expand_host(self, item); return end
   c.jumping, c.error = true, nil
   self:redraw()
-  rex.after(0, function()
+  jobs.after(self, 0, function()
     if c.closed then return end
     local function leave()
       local block = item.kind == "Block" and item or nil
@@ -537,19 +500,19 @@ local function jump(self, item)
       end
 
       if remote then
-        local opener = c.client_id and rex.call("client.inspect", { client_id = c.client_id })
+        local opener = c.client_id and jobs.call("client.inspect", { client_id = c.client_id })
         local client_label = opener and opener.client and opener.client.info and opener.client.info.label
         if type(client_label) ~= "string" or client_label == "" then
           return nil, "Opening client has no label. Reopen from the Rex app to switch hosts."
         end
         local remote_id, list_err = remote_client(host, client_label)
         if not remote_id then
-          local connected, why = rex.call("client.perform", {
+          local connected, why = jobs.call("client.perform", {
             client_id = c.client_id, action = "client.host.connect",
             args = { host = remote }, timeout_ms = 3000,
           })
           if not connected then return nil, why or list_err end
-          rex.exec{ "sleep", "1" }
+          coroutine.yield(1)
           remote_id, list_err = remote_client(host, client_label)
         end
         if not remote_id then
@@ -561,10 +524,10 @@ local function jump(self, item)
         })
         if not ok then return nil, why end
       elseif sid ~= c.origin_session then
-        if not c.client_id or not rex.call("client.inspect", { client_id = c.client_id }) then
+        if not c.client_id or not jobs.call("client.inspect", { client_id = c.client_id }) then
           return nil, "Opening client disconnected. Reopen from the Rex app to switch sessions."
         end
-        local ok, why = rex.call("client.perform", {
+        local ok, why = jobs.call("client.perform", {
           client_id = c.client_id, action = "session.select",
           args = { session_id = sid, window_id = wid }, timeout_ms = 3000,
         })
@@ -585,7 +548,7 @@ local function jump(self, item)
         if not ok then return nil, why end
         -- A cancelled or confirmed current-window selection should land on the opener.
         if not remote and c.origin_block and target_window.focused_block_id == self.id then
-          return rex.call("session.focus_block", { session_id = sid, block_id = c.origin_block })
+          return jobs.call("session.focus_block", { session_id = sid, block_id = c.origin_block })
         end
       end
       return true
@@ -660,10 +623,9 @@ local function draw_panes(frame, panes, hits, screens, x, y, w, h, scroll, note,
   for _, pane in ipairs(panes) do
     local rx, ry, rw, rh = pane_cells(x, y, w, h, pane.rect)
     if rw >= 2 and rh >= 2 then
-      local marks = pane.block.label
+      local marks = (pane.focused and "● " or "") .. pane.block.label
       if pane.zoomed then marks = marks .. " [Z]" end
-      if pane.focused then marks = marks .. " *" end
-      local style = pane.block == target and styles.selected or pane.focused and styles.title or styles.dim
+      local style = pane.block == target and styles.selected or pane.focused and styles.focus or styles.dim
       draw_box(frame, rx, ry, rw, rh, style, marks)
       local data = screens[pane.block.key]
       local lines = data and data.lines
@@ -728,7 +690,9 @@ local function next_capture(c)
   if not c.grid or c.small or c.loading or c.closed then return end
   local function missing(index)
     for _, pane in ipairs(c.rows[index].item.panes) do
-      if not c.screens[pane.block.key] then return pane.block end
+      local block = pane.block
+      local server = block.host and block.host.server
+      if not c.screens[block.key] and not c.capturing[server or ""] then return block end
     end
   end
   if not c.rows[c.index] then return end
@@ -744,14 +708,18 @@ end
 
 local function schedule_capture(self)
   local c = self.cache
-  if c.capturing or not next_capture(c) then return end
-  c.capturing = true
-  rex.after(0.02, function()
+  if c.capture_queued or not next_capture(c) then return end
+  c.capture_queued = true
+  jobs.after(self, 0.02, function()
+    c.capture_queued = false
     local block = next_capture(c)
-    if not block then c.capturing = false; return end
+    if not block then return end
     local cache = c.screens
+    local server = block.host and block.host.server or ""
+    c.capturing[server] = true
+    if server ~= "" then schedule_capture(self) end
     local result = call_on(block.host, "block.method", capture_args(block))
-    c.capturing = false
+    c.capturing[server] = nil
     if c.closed then return end
     cache[block.key] = screen_data(result)
     self:redraw()
@@ -778,6 +746,7 @@ local function draw_grid(self, frame, w, h)
     row.band, row.col = #bands, band.count
     band.count = band.count + 1
   end
+  local origin = c.model.by_id[origin_key(c, c.origin_block)]
   local active = c.rows[c.index].band
   local height = math.min(h, c.card_height + 1)
   local visible = math.floor(h / height)
@@ -788,7 +757,8 @@ local function draw_grid(self, frame, w, h)
   for b = first, last do
     local band = bands[b]
     local y = 3 + (b - first) * height
-    local heading = band.session.search_text
+    local remote = band.session.host and band.session.host.server
+    local heading = (remote and "REMOTE  " or "LOCAL   ") .. band.session.search_text
     frame:print(2, y, styles.title(rex.text.truncate(heading, w - 2)))
     local count = c.zoom and 1 or band.count
     for col = 0, count - 1 do
@@ -799,9 +769,12 @@ local function draw_grid(self, frame, w, h)
       local card = { index = index, x = x, y = y + 1, w = width, h = height - 1, panes = {} }
       cards[#cards + 1] = card
       local selected = index == c.index
-      local caption = (selected and "> " or "  ") .. row.item.label
-      local style = selected and styles.selected or styles.dim
-      frame:print(x, y + 1, style(rex.text.pad(rex.text.truncate(caption, width), width)))
+      local current = origin and row.item == origin.parent
+      local style = selected and styles.selected or current and styles.focus or styles.dim
+      local marker = (selected and "> " or "  ") .. (current and "* " or "")
+      frame:print(x, y + 1, style(marker))
+      local title = row.hits and row.path or row.item.label
+      matches.print(frame, x + #marker, y + 1, width - #marker, title, row.hits, style, styles.match)
       draw_panes(frame, row.item.panes, card.panes, c.screens, x, y + 2, width, height - 2,
         selected and c.preview_scroll or 0, "Loading…", selected and row.target)
       if #row.item.panes == 0 then frame:print(x, y + 2, styles.dim("No visible blocks")) end
@@ -816,7 +789,8 @@ local function draw_search(self, frame, x, y, w)
   if w < 1 then return end
   local text
   if c.mode == "search" then
-    text = styles.title("/ " .. rex.text.truncate_left(c.query .. "█", w - 2))
+    local style = c.pulse and styles.flash or styles.title
+    text = style("/ " .. rex.text.truncate_left(c.query .. "█", w - 2))
   elseif c.query == "" then
     text = styles.dim(rex.text.truncate("/ Search…", w))
   else
@@ -849,15 +823,18 @@ local function draw_tree(self, frame, x, y, w, h)
     local name = item.label
     if item.kind == "Host" and item.error then name = name .. "  " .. clean(item.error) end
     if c.query ~= "" then
-      text = string.format("%s %s%s", active and ">" or " ", name, is_current and "  *" or "")
-      if row.subtitle then text = text .. "  " .. row.subtitle end
+      local style = active and styles.selected or styles.dim
+      local marker = (active and "> " or "  ") .. item.kind:sub(1, 1) .. " "
+      frame:print(x, y + i - 1, style(marker))
+      local path = item.search_text .. (is_current and "  *" or "")
+      matches.print(frame, x + #marker, y + i - 1, w - #marker, path, row.hits, style, styles.match)
     else
       local glyph = #item.children == 0 and "·" or (c.expanded[item.key] and "▾" or "▸")
       text = string.format("%s %s%s %s%s", active and ">" or " ", string.rep("  ", row.depth), glyph,
         name, is_current and "  *" or "")
+      text = rex.text.truncate(text, w)
+      frame:print(x, y + i - 1, active and styles.selected(rex.text.pad(text, w)) or text)
     end
-    text = rex.text.truncate(text, w)
-    frame:print(x, y + i - 1, active and styles.selected(rex.text.pad(text, w)) or text)
   end
 end
 
@@ -875,10 +852,60 @@ local function select_item(self, key)
 end
 
 local function clicked_twice(c, key)
-  local now = os.clock()
+  local now = rex.time.monotonic()
   local again = c.last_click and c.last_click.id == key and (now - c.last_click.at) <= 0.4
   c.last_click = { id = key, at = now }
   return again
+end
+
+local function pulse(self)
+  local c, token = self.cache, {}
+  c.pulse = token
+  jobs.after(self, 0.14, function()
+    if c.pulse == token then c.pulse = nil; self:redraw() end
+  end)
+end
+
+local rename_methods = {
+  Session = "session.set_label", Window = "session.set_window_label", Block = "session.set_block_label",
+}
+
+local function palette_action(self, action, value)
+  local c = self.cache
+  if not action then self:redraw(); return end
+  local state = c.palette
+  c.palette = nil
+  if action == "cancel" then self:redraw(); return end
+  local item = state.item
+  if action == "jump" then jump(self, item); return end
+  local creating = action == "new"
+  c.saving = creating and "Creating window…" or "Renaming…"
+  self:redraw()
+  jobs.after(self, 0, function()
+    local args = { session_id = state.session.id }
+    local method = rename_methods[item.kind]
+    if creating then
+      method = "session.new_window"
+      args.window_label, args.focus = value, false
+      args.layout = { block = { flavor = "com.superlogical.terminal.shell" } }
+    else
+      args.label = value
+      if item.kind == "Window" then args.window_id = item.id end
+      if item.kind == "Block" then args.block_id = item.id end
+    end
+    local result, err = call_on(item.host, method, args)
+    c.saving = nil
+    if c.closed then return end
+    if not result then c.error = err or "Action failed"; self:redraw(); return end
+    c.mode, c.query, c.zoom = "browse", "", false
+    local target = item
+    if creating then
+      target = { key = window_key(state.session, result.window_id), host = item.host, parent = state.session }
+    end
+    local parent = target.parent
+    while parent do c.expanded[parent.key] = true; parent = parent.parent end
+    load(self, target)
+  end)
 end
 
 local function dispatch(self, action, text)
@@ -894,20 +921,22 @@ local function dispatch(self, action, text)
   local item = selection(c)
   local key = item and item.key
   c.error, c.restore_key, c.last_click = nil, nil, nil
-  if action == "help" then
+  if action == "actions" then
+    if not item then return end
+    c.palette = palette.open(item, matches)
+    pulse(self)
+  elseif action == "help" then
     c.previous_mode, c.mode = c.mode, "help"
+    pulse(self)
   elseif action == "tree" or action == "grid" then
     if c.grid == (action == "grid") then return end
     c.grid, c.zoom = action == "grid", false
     if c.mode == "preview" then c.mode = "browse" end
     select_item(self, key)
-    local pulse = {}
-    c.pulse = pulse
-    rex.after(0.16, function()
-      if not c.closed and c.pulse == pulse then c.pulse = nil; self:redraw() end
-    end)
+    pulse(self)
   elseif action == "search" or action == "browse" or action == "preview" then
     c.mode = action
+    if action == "search" then pulse(self) end
   elseif action == "insert" then
     c.query, c.index = c.query .. text, 1
     rebuild(self)
@@ -949,10 +978,11 @@ rex.block_type{
     local opts = self.options or {}
     c.origin_session, c.origin_block, c.client_id = opts.session_id, opts.block_id, opts.client_id
     c.rows, c.expanded, c.index, c.top, c.preview_request = {}, {}, 1, 1, 0
-    c.mode, c.query, c.preview_scroll, c.pending_hosts = "browse", "", 0, 0
+    c.mode, c.query, c.preview_scroll = "browse", "", 0
+    c.pending_hosts, c.offline = 0, 0
     c.preview_panes_data, c.layout = {}, {}
     c.model = { roots = {}, by_id = {}, all_items = {} }
-    c.screens, c.first_band = {}, 1
+    c.screens, c.capturing, c.first_band = {}, {}, 1
     local grid = type(opts.grid) == "table" and opts.grid or {}
     c.grid = opts.view == "grid"
     c.min_width = math.max(16, math.floor(tonumber(grid.min_width) or 38))
@@ -992,14 +1022,19 @@ rex.block_type{
     end
     chrome.footer(frame, c, selection(c))
     if c.mode == "help" then chrome.help(frame, c) end
+    if c.palette then palette.draw(frame, c.palette, styles, c.pulse) end
   end,
   key = function(self, event)
-    dispatch(self, navigation.command(self.cache, event))
+    local c = self.cache
+    if c.saving then return end
+    if c.palette then palette_action(self, palette.key(c.palette, event)); return end
+    dispatch(self, navigation.command(c, event))
   end,
   on = {
     mouse = function(self, ev)
       local c = self.cache
-      if c.jumping or c.loading or c.small or not c.layout then return end
+      if c.jumping or c.saving or c.loading or c.small or not c.layout then return end
+      if c.palette then palette_action(self, palette.mouse(c.palette, ev)); return end
       local x, y = ev.x, ev.y
       if c.mode == "help" then
         if ev.kind == "press" and ev.button == "left" and (inside(c.layout.tabs.help, x, y) or not inside(c.layout.help, x, y)) then

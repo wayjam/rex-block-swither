@@ -5,7 +5,7 @@ Browse and preview the sessions, windows, and blocks on this Rex Server and on t
 Install with [rexipe](https://github.com/wayjam/rexipe):
 
 ```sh
-rexipe add git:git@github.com:wayjam/rex-block-swither.git
+rexipe add --adapter native git:git@github.com:wayjam/rex-block-swither.git
 ```
 
 Open **Switch Session / Window / Block…** from the Rex Command Palette. To open it with your own prefix, add a binding to `init.lua`. This example uses `Ctrl+a`, then `s`.
@@ -14,7 +14,15 @@ Open **Switch Session / Window / Block…** from the Rex Command Palette. To ope
 rex.bind("ctrl+a>s", "rex_block_switcher_open")
 ```
 
-The switcher opens in tree view. Pass `view = "grid"` to open in grid view instead. `grid.min_width` is the minimum card width in columns, and `grid.height` is the card height in rows.
+The switcher opens in Tree. Click **Grid** or press `Tab` to change views. The filter stays active. When you return to Tree, the switcher expands the path to the selected window or block.
+
+To start in Grid with Rexipe, add this option to the plugin's section in `plugins.toml`. `min_width` sets the minimum card width in columns. `height` sets the preferred card height in rows.
+
+```toml
+opts = { view = "grid", grid = { min_width = 38, height = 12 } }
+```
+
+For a manual Lua installation, pass the options to `setup`.
 
 ```lua
 require("rex_block_switcher").setup({
@@ -28,12 +36,14 @@ require("rex_block_switcher").setup({
 | `↑` / `↓`, `j` / `k` | Move through the tree or the filtered list. In grid view, move between cards |
 | `←` / `→`, `h` / `l` | Collapse or expand. In grid view, move between cards |
 | `Tab` | Switch between tree view and grid view |
+| `?` | Open shortcuts. Press `Esc` or click outside to dismiss |
+| `p` | Focus the Tree preview. Scroll with `j` and `k`. Press `Esc` to return to the same row |
 | `Space` | Enlarge the selected card. Grid view only |
 | `/` | Start fuzzy search |
 | `[` / `]` | Scroll the preview |
 | `r` | Refresh the tree and preview |
 | `Enter` | Jump to the selected session, window, or block |
-| `Esc` | Clear the filter, or close when the filter is empty |
+| `Esc` | Leave the current mode, restore a zoomed card, clear the filter, then close on successive presses |
 | `q` | Close and return to the original focus |
 
 While search is open, typed characters extend the query. `Backspace` deletes one character, `↑` / `↓` move the selection, `Enter` jumps, and `Esc` returns to the current view and keeps the filter. In tree view, matches are sessions, windows, and blocks. Each match shows its window and session. In grid view, a match keeps the window card and selects the matching block inside it.
@@ -50,7 +60,7 @@ While search is open, typed characters extend the query. `Backspace` deletes one
 | Double-click a pane | Jump to that block |
 | Click a grid card or a pane inside it | Select that window or block |
 | Double-click a grid card or pane | Jump to that window or block |
-| Wheel in grid view | Move the selected card |
+| Wheel in grid view | Move between rows or scroll the enlarged card |
 
 `*` marks the starting location. `[Z]` marks a zoomed pane. Moving through the tree updates the preview without changing focus. A block row previews that block. A window or session row previews the window, and a window with more than one visible block draws each block in its layout rectangle. Minimized floating layers stay out of that preview. When screen capture is unavailable, the preview shows the block name and flavor. Cross-session jumps use the connected Rex client that opened the switcher.
 

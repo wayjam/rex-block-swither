@@ -5,6 +5,7 @@ rex_api = ">=69"
 
 [lua]
 entry = "src/rex_block_switcher/init.lua"
+init = "setup-options"
 paths = ["src"]
 
 [[blocks]]

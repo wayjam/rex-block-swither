@@ -37,6 +37,7 @@ require("rex_block_switcher").setup({
 | `←` / `→`, `h` / `l` | Collapse or expand. In grid view, move between cards |
 | `Tab` | Switch between tree view and grid view |
 | `?` | Open shortcuts. Press `Esc` or click outside to dismiss |
+| `:` | Open Actions for the selected target |
 | `p` | Focus the Tree preview. Scroll with `j` and `k`. Press `Esc` to return to the same row |
 | `Space` | Enlarge the selected card. Grid view only |
 | `/` | Start fuzzy search |
@@ -47,6 +48,10 @@ require("rex_block_switcher").setup({
 | `q` | Close and return to the original focus |
 
 While search is open, typed characters extend the query. `Backspace` deletes one character, `↑` / `↓` move the selection, `Enter` jumps, and `Esc` returns to the current view and keeps the filter. In tree view, matches are sessions, windows, and blocks. Each match shows its window and session. In grid view, a match keeps the window card and selects the matching block inside it.
+
+Search highlights matched characters in the path. `S`, `W`, and `B` identify session, window, and block results. Grid headings distinguish local and remote sessions. `>` marks the selection, `*` marks the starting window, and `●` marks a focused block. The header counts pending and offline hosts. Open Tree to see connection errors.
+
+Press `:` or click **Actions**. Type to filter the commands, then press `Enter` or click a command. **Switch** opens the selected target. **Rename** changes its label. **New window** creates a shell in the selected session and selects its card or row. Leave the title blank for an automatic name. Press `Enter` to jump to it. On a host row, the only command is **Expand host**.
 
 | Mouse | Action |
 |---|---|

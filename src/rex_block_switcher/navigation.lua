@@ -3,7 +3,7 @@ local M = {}
 local directions = { h = "left", j = "down", k = "up", l = "right" }
 local arrows = { left = true, right = true, up = true, down = true }
 local shortcuts = {
-  ["/"] = "search", ["?"] = "help", q = "close", r = "refresh",
+  ["/"] = "search", ["?"] = "help", [":"] = "actions", q = "close", r = "refresh",
   home = "first", g = "first", ["end"] = "last", G = "last", ["shift+g"] = "last",
   ["["] = "scroll_up", ["]"] = "scroll_down",
 }
